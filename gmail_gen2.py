@@ -1,10 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Gmail Account Generator + Auto Registration
--------------------------------------------
-Generates fresh Gmail usernames and drives Google's real sign-up flow
-(Playwright) to register accounts with US locale / US timezone.
+Gmail Account Generator + Auto Registration (Dynamic Flow)
 """
 
 import argparse
@@ -211,11 +208,23 @@ def build_sms_provider(name: str, key: str):
 
 
 # --------------------------------------------------------------------------
-# 3. Playwright sign-up flow (Robust Selectors)
+# 3. Playwright helpers (Dynamic Flow)
 # --------------------------------------------------------------------------
 
-def _first_visible(page, selectors, timeout=15000):
-    """Try several selectors, return the first one that appears and is visible."""
+def _debug_page(page, label="debug"):
+    """Print page info and save a screenshot for debugging."""
+    try:
+        os.makedirs("screens", exist_ok=True)
+        shot = f"screens/{label}_{int(time.time())}.png"
+        page.screenshot(path=shot)
+        txt = page.locator("body").inner_text()[:400].replace("\n", " ")
+        return f"url={page.url} | body={txt} | shot={shot}"
+    except Exception as e:
+        return f"debug_failed: {e}"
+
+
+def _first_visible(page, selectors, timeout=12000):
+    """Return first visible locator from selectors within timeout (ms)."""
     deadline = time.time() + timeout / 1000.0
     while time.time() < deadline:
         for sel in selectors:
@@ -225,12 +234,11 @@ def _first_visible(page, selectors, timeout=15000):
                     return loc
             except Exception:
                 continue
-        page.wait_for_timeout(400)
+        page.wait_for_timeout(350)
     return None
 
 
-def _safe_fill(page, selectors, value, timeout=10000) -> bool:
-    """Safely find an input field and fill it. Returns True on success."""
+def _safe_fill(page, selectors, value, timeout=8000) -> bool:
     box = _first_visible(page, selectors, timeout=timeout)
     if box is None:
         return False
@@ -250,19 +258,129 @@ def _click_next(page):
     btn = _first_visible(page, [
         "#accountDetailsNext button",
         "button:has-text('Next')",
-        "button:has-text('التالي')",
         "#next",
         "div[role='button']:has-text('Next')",
         "button[jsname='V67aGc']",
-    ], timeout=15000)
+        "button:has-text('التالي')",
+    ], timeout=10000)
     if btn:
         try:
             btn.click()
-            page.wait_for_timeout(3000)
+            page.wait_for_timeout(2500)
             return True
         except Exception:
             return False
     return False
+
+
+def _handle_birthday_gender(page) -> bool:
+    """Handle the 'Basic information / birthday & gender' step if present."""
+    day_box = _first_visible(page, [
+        "#day",
+        "input[aria-label*='Day']",
+        "input[name='day']",
+        "input[type='text'][maxlength='2']",
+    ], timeout=5000)
+
+    if not day_box:
+        return False
+
+    # Month dropdown
+    try:
+        month = _first_visible(page, ["#month", "select[aria-label*='Month']"], timeout=3000)
+        if month:
+            try:
+                month.select_option(index=random.randint(1, 12))
+            except Exception:
+                month.click()
+                page.wait_for_timeout(400)
+                page.locator("li[data-value='4']").first.click()
+    except Exception:
+        pass
+
+    # Day
+    try:
+        day_box.fill(str(random.randint(1, 28)))
+    except Exception:
+        pass
+
+    # Year
+    year_box = _first_visible(page, ["#year", "input[aria-label*='Year']"], timeout=3000)
+    if year_box:
+        try:
+            year_box.fill(str(random.randint(1988, 2000)))
+        except Exception:
+            pass
+
+    # Gender
+    gender = _first_visible(page, [
+        "select#gender",
+        "select[aria-label*='Gender']",
+        "#gender",
+    ], timeout=3000)
+    if gender:
+        try:
+            gender.select_option(index=random.randint(1, 2))
+        except Exception:
+            pass
+
+    _click_next(page)
+    page.wait_for_timeout(3000)
+    return True
+
+
+def _handle_username(page, cand: dict) -> bool:
+    """Fill username field if present and click Next."""
+    username_box = _first_visible(page, [
+        "input[name='Username']",
+        "#username",
+        "input[aria-label*='Username']",
+        "input[aria-label*='username']",
+    ], timeout=5000)
+    if not username_box:
+        return False
+    try:
+        username_box.click()
+        username_box.fill(cand["username"])
+    except Exception:
+        return False
+    _click_next(page)
+    page.wait_for_timeout(3000)
+    return True
+
+
+def _handle_password(page, cand: dict) -> bool:
+    """Fill password (and confirm password if present) and click Next."""
+    pw_box = _first_visible(page, [
+        "input[name='Passwd']",
+        "#passwd",
+        "input[aria-label*='Password']",
+        "input[type='password']",
+    ], timeout=5000)
+    if not pw_box:
+        return False
+    try:
+        pw_box.click()
+        pw_box.fill(cand["password"])
+    except Exception:
+        return False
+
+    # Confirm password if separate
+    confirm = _first_visible(page, [
+        "input[name='ConfirmPasswd']",
+        "#confirm-passwd",
+        "input[aria-label*='Confirm']",
+    ], timeout=2500)
+    if confirm:
+        try:
+            confirm.click()
+            confirm.fill(cand["password"])
+        except Exception:
+            pass
+
+    _click_next(page)
+    page.wait_for_timeout(3000)
+    return True
 
 
 def register_account(pw, cand: dict, proxy: dict, sms: SmsProvider,
@@ -291,199 +409,122 @@ def register_account(pw, cand: dict, proxy: dict, sms: SmsProvider,
         page.goto(SIGNUP_URL, timeout=60000, wait_until="domcontentloaded")
         page.wait_for_timeout(3000)
 
-        # --- Step 1: name ---
+        # --- Initial Step: First name + Last name ---
         first_box = _first_visible(page, [
             "input[name='firstName']",
             "#firstName",
             "input[aria-label*='First name']",
-            "input[type='text']"
         ], timeout=15000)
         if not first_box:
-            title = page.title()
-            body_snippet = page.locator("body").inner_text()[:300].replace("\n", " ")
-            result["status"] = f"blocked_before_form | title={title} | body={body_snippet}"
+            result["status"] = f"blocked_before_form | {_debug_page(page, 'blocked')}"
             return result
 
-        # Fill first name
-        try:
-            first_box.fill(cand["first"])
-        except Exception as e:
-            result["status"] = f"error_fill_first: {type(e).__name__}"
-            return result
+        first_box.fill(cand["first"])
 
-        # Fill last name
-        last_box = _first_visible(page, [
+        if not _safe_fill(page, [
             "input[name='lastName']",
             "#lastName",
             "input[aria-label*='Last name']",
-            "input[type='text'] >> nth=1"
-        ], timeout=10000)
-        if not last_box:
-            result["status"] = "last_name_not_found"
+        ], cand["last"], timeout=5000):
+            result["status"] = f"last_name_not_found | {_debug_page(page, 'no_last')}"
             return result
-        last_box.fill(cand["last"])
-
-        _click_next(page)
-        page.wait_for_timeout(4000)  # Wait longer for username field transition
-
-        # --- Step 1.5: username ---
-        username_box = _first_visible(page, [
-            "input[name='Username']",
-            "#username",
-            "input[aria-label*='Username']",
-            "input[aria-label*='username']",
-            "input[type='text']",
-            "input[type='email']"
-        ], timeout=15000)
-
-        if not username_box:
-            body = page.locator("body").inner_text()[:300].replace("\n", " ")
-            result["status"] = f"username_field_not_found | url={page.url} | body={body}"
-            return result
-
-        try:
-            username_box.click()
-            username_box.fill(cand["username"])
-        except Exception as e:
-            result["status"] = f"error_fill_username: {type(e).__name__}"
-            return result
-
-        _click_next(page)
-        page.wait_for_timeout(3000)
-
-        # --- Step 1.6: password ---
-        if not _safe_fill(page, [
-            "input[name='Passwd']",
-            "#passwd",
-            "input[aria-label*='Password']",
-            "input[type='password']"
-        ], cand["password"], timeout=12000):
-            result["status"] = "password_field_not_found"
-            return result
-
-        _click_next(page)
-        page.wait_for_timeout(3000)
-
-        # Confirm password (if separate field exists)
-        _safe_fill(page, [
-            "input[name='ConfirmPasswd']",
-            "#confirm-passwd",
-            "input[aria-label*='Confirm']"
-        ], cand["password"], timeout=5000)
 
         _click_next(page)
         page.wait_for_timeout(3500)
 
-        # --- Check username taken ---
-        body = page.locator("body").inner_text().lower()
-        if "username is taken" in body or "already taken" in body:
-            result["status"] = "username_taken"
-            return result
+        # --------------------------------------------------------------
+        # Dynamic loop: handle steps in whatever order Google presents
+        # (birthday/gender, username, password, phone)
+        # --------------------------------------------------------------
+        phone_done = False
+        loop_guard = 0
 
-        # --- Step 2: phone verification ---
-        phone_box = _first_visible(page, [
-            "input[type='tel']",
-            "#phoneNumberId",
-            "input[aria-label*='Phone']"
-        ], timeout=12000)
+        while loop_guard < 10:
+            loop_guard += 1
+            body = page.locator("body").inner_text().lower()
 
-        if not phone_box:
-            result["status"] = "no_phone_step"
-            _verify_ai_studio(page, result, screenshot_dir)
-            return result
+            # Check username taken
+            if "username is taken" in body or "already taken" in body:
+                result["status"] = "username_taken"
+                return result
 
-        if sms is None:
-            result["status"] = "needs_sms_key"
-            return result
-
-        number, activation_id = sms.get_number()
-        if not _safe_fill(page, [
-            "input[type='tel']",
-            "#phoneNumberId",
-            "input[aria-label*='Phone']"
-        ], number, timeout=5000):
-            sms.cancel(activation_id)
-            activation_id = None
-            result["status"] = "phone_field_not_found"
-            return result
-
-        _click_next(page)
-        page.wait_for_timeout(3000)
-
-        body = page.locator("body").inner_text()
-        if "cannot be used" in body.lower() or "not valid" in body.lower():
-            sms.cancel(activation_id)
-            activation_id = None
-            result["status"] = "phone_rejected"
-            return result
-
-        # --- Step 3: SMS code ---
-        code_box = _first_visible(page, [
-            "input[name='code']",
-            "#code",
-            "input[type='tel']",
-            "input[aria-label*='code']"
-        ], timeout=15000)
-        if not code_box:
-            result["status"] = "no_code_field"
-            return result
-
-        code = sms.get_code(activation_id)
-        if not _safe_fill(page, [
-            "input[name='code']",
-            "#code",
-            "input[type='tel']"
-        ], code, timeout=5000):
-            result["status"] = "code_field_not_found"
-            return result
-
-        _click_next(page)
-        page.wait_for_timeout(4000)
-
-        # --- Step 4: birthday / gender ---
-        for _ in range(3):
-            birthday = _first_visible(page, ["#day", "input[aria-label*='Day']"], timeout=2500)
-            if birthday and birthday.is_visible():
-                try:
-                    month = _first_visible(page, ["#month"], timeout=2500)
-                    if month:
-                        month.click()
-                        page.wait_for_timeout(500)
-                        page.locator("li[data-value='4']").first.click()
-                except Exception:
-                    pass
-                try:
-                    birthday.fill(str(random.randint(1, 28)))
-                    year_box = _first_visible(page, ["#year"], timeout=2500)
-                    if year_box:
-                        year_box.fill(str(random.randint(1988, 2000)))
-                except Exception:
-                    pass
-                _click_next(page)
-                page.wait_for_timeout(2500)
+            # 1) Birthday / Gender step
+            if _handle_birthday_gender(page):
                 continue
 
-            gender = _first_visible(page, ["select#gender", "select[aria-label*='Gender']"], timeout=2500)
-            if gender and gender.is_visible():
-                try:
-                    gender.select_option(index=random.randint(1, 2))
-                except Exception:
-                    pass
-                _click_next(page)
-                page.wait_for_timeout(2500)
+            # 2) Username step
+            if _handle_username(page, cand):
                 continue
-            break
 
+            # 3) Password step
+            if _handle_password(page, cand):
+                continue
+
+            # 4) Phone number step
+            phone_box = _first_visible(page, [
+                "input[type='tel']",
+                "#phoneNumberId",
+                "input[aria-label*='Phone']",
+            ], timeout=4000)
+
+            if phone_box and not phone_done:
+                if sms is None:
+                    result["status"] = "needs_sms_key"
+                    return result
+
+                number, activation_id = sms.get_number()
+                try:
+                    phone_box.click()
+                    phone_box.fill(number)
+                except Exception as e:
+                    sms.cancel(activation_id)
+                    activation_id = None
+                    result["status"] = f"error_fill_phone: {type(e).__name__}"
+                    return result
+
+                _click_next(page)
+                page.wait_for_timeout(3000)
+
+                body = page.locator("body").inner_text().lower()
+                if "cannot be used" in body or "not valid" in body:
+                    sms.cancel(activation_id)
+                    activation_id = None
+                    result["status"] = "phone_rejected"
+                    return result
+
+                # SMS code step
+                code_box = _first_visible(page, [
+                    "input[name='code']",
+                    "#code",
+                    "input[type='tel']",
+                    "input[aria-label*='code']",
+                ], timeout=12000)
+                if not code_box:
+                    result["status"] = f"no_code_field | {_debug_page(page, 'no_code')}"
+                    return result
+
+                code = sms.get_code(activation_id)
+                code_box.click()
+                code_box.fill(code)
+                _click_next(page)
+                page.wait_for_timeout(4000)
+
+                sms.finish(activation_id)
+                activation_id = None
+                phone_done = True
+                continue
+
+            # 5) If we reached a consent / review page and no more inputs, break
+            if phone_done or not _first_visible(page, ["input[type='password']", "input[type='text']", "input[type='tel']"], timeout=3000):
+                break
+
+        # Final verification
         body = page.locator("body").inner_text().lower()
         if any(k in body for k in ("couldn't verify", "try again", "this phone number")):
             result["status"] = "verification_failed"
             return result
 
         result["status"] = "registered"
-        if activation_id:
-            sms.finish(activation_id)
-            activation_id = None
-
         _verify_ai_studio(page, result, screenshot_dir)
         return result
 
