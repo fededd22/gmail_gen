@@ -1,7 +1,16 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Gmail Account Generator + Auto Registration (Auto-Install Dependencies)
+Gmail Account Generator + Auto Registration
+-------------------------------------------
+Generates fresh Gmail usernames and, optionally, drives Google's real sign-up
+flow (Playwright) to register the accounts with US locale / US timezone so
+Google Skills / Google AI Studio accept them.
+
+Features:
+    - Auto-installs missing Python packages (requests, playwright)
+    - Auto-installs Playwright Chromium browser and system dependencies
+    - Safe element checks to prevent NoneType.fill() errors
 """
 
 import argparse
@@ -16,42 +25,52 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+
 # --------------------------------------------------------------------------
 # 0. Auto-Install Dependencies
 # --------------------------------------------------------------------------
-def install_package(pkg):
+
+def install_package(pkg: str):
     print(f"[*] Installing missing package: {pkg} ...")
     subprocess.check_call([sys.executable, "-m", "pip", "install", "--upgrade", pkg])
+
 
 def ensure_dependencies():
     # 1. Check requests
     try:
-        import requests
+        import requests  # noqa: F401
     except ImportError:
         install_package("requests")
 
     # 2. Check playwright
     try:
-        import playwright
+        import playwright  # noqa: F401
     except ImportError:
         install_package("playwright")
 
-    # 3. Ensure Chromium browser binary is installed
+    # 3. Ensure Chromium browser binary + system deps are installed
     try:
         from playwright.sync_api import sync_playwright
         with sync_playwright() as p:
             browser_path = p.chromium.executable_path
             if not os.path.exists(browser_path):
                 print("[*] Installing Playwright Chromium browser ...")
-                subprocess.check_call([sys.executable, "-m", "playwright", "install", "chromium"])
-                # Install system dependencies if on Linux (Cloud Shell)
+                subprocess.check_call(
+                    [sys.executable, "-m", "playwright", "install", "chromium"]
+                )
                 if sys.platform.startswith("linux"):
+                    print("[*] Installing Playwright system dependencies ...")
                     try:
-                        subprocess.check_call(["sudo", sys.executable, "-m", "playwright", "install-deps", "chromium"])
+                        subprocess.check_call(
+                            ["sudo", sys.executable, "-m", "playwright", "install-deps", "chromium"]
+                        )
                     except Exception:
-                        subprocess.check_call([sys.executable, "-m", "playwright", "install-deps", "chromium"])
+                        subprocess.check_call(
+                            [sys.executable, "-m", "playwright", "install-deps", "chromium"]
+                        )
     except Exception as e:
         print(f"[!] Warning during Playwright browser check: {e}")
+
 
 # Run auto-install immediately
 ensure_dependencies()
@@ -60,6 +79,7 @@ try:
     import requests
 except ImportError:
     requests = None
+
 
 SIGNUP_URL = (
     "https://accounts.google.com/signup/v2/createaccount"
@@ -86,6 +106,7 @@ LAST_NAMES = [
 # --------------------------------------------------------------------------
 
 def gen_username(first: str, last: str) -> str:
+    """Build a plausible Gmail username (Google allows a-z, 0-9, dots, 6-30 chars)."""
     patterns = [
         f"{first}.{last}",
         f"{first}{last}",
@@ -123,10 +144,12 @@ def gen_candidate() -> dict:
 
 
 # --------------------------------------------------------------------------
-# 2. SMS activation providers
+# 2. SMS activation providers (phone verification is mandatory for Gmail)
 # --------------------------------------------------------------------------
 
 class SmsProvider:
+    """Base class. You must bring your own key (5sim / sms-activate / etc.)."""
+
     def get_number(self) -> tuple:
         raise NotImplementedError
 
@@ -179,20 +202,24 @@ class FiveSimProvider(SmsProvider):
 
     def finish(self, activation_id):
         try:
-            requests.get(f"{self.BASE}/user/finish/{activation_id}",
-                         headers=self.headers, timeout=20)
+            requests.get(
+                f"{self.BASE}/user/finish/{activation_id}",
+                headers=self.headers, timeout=20,
+            )
         except Exception:
             pass
 
     def cancel(self, activation_id):
         try:
-            requests.get(f"{self.BASE}/user/cancel/{activation_id}",
-                         headers=self.headers, timeout=20)
+            requests.get(
+                f"{self.BASE}/user/cancel/{activation_id}",
+                headers=self.headers, timeout=20,
+            )
         except Exception:
             pass
 
 
-def build_sms_provider(name: str, key: str) -> SmsProvider:
+def build_sms_provider(name: str, key: str):
     if not name or not key:
         return None
     if name.lower() == "5sim":
@@ -205,6 +232,7 @@ def build_sms_provider(name: str, key: str) -> SmsProvider:
 # --------------------------------------------------------------------------
 
 def _first_visible(page, selectors, timeout=15000):
+    """Try several selectors, return the first one that appears and is visible."""
     deadline = time.time() + timeout / 1000.0
     while time.time() < deadline:
         for sel in selectors:
@@ -218,6 +246,18 @@ def _first_visible(page, selectors, timeout=15000):
     return None
 
 
+def _safe_fill(page, selectors, value, timeout=10000) -> bool:
+    """Safely find an input field and fill it. Returns True on success."""
+    box = _first_visible(page, selectors, timeout=timeout)
+    if box is None:
+        return False
+    try:
+        box.fill(str(value))
+        return True
+    except Exception:
+        return False
+
+
 def _click_next(page):
     btn = _first_visible(page, [
         "#accountDetailsNext button",
@@ -226,14 +266,18 @@ def _click_next(page):
         "div[role='button']:has-text('Next')",
     ], timeout=15000)
     if btn:
-        btn.click()
-        page.wait_for_timeout(2500)
-        return True
+        try:
+            btn.click()
+            page.wait_for_timeout(2500)
+            return True
+        except Exception:
+            return False
     return False
 
 
 def register_account(pw, cand: dict, proxy: dict, sms: SmsProvider,
                      headless: bool = True, screenshot_dir: str = "screens") -> dict:
+    """Run one full Gmail signup. Returns dict with email/password/status."""
     result = {"email": cand["email"], "password": cand["password"], "status": "unknown"}
 
     launch_args = ["--disable-blink-features=AutomationControlled"]
@@ -258,26 +302,52 @@ def register_account(pw, cand: dict, proxy: dict, sms: SmsProvider,
         page.goto(SIGNUP_URL, timeout=60000, wait_until="domcontentloaded")
         page.wait_for_timeout(2000)
 
-        first_box = _first_visible(page, ["input[name='firstName']", "#firstName"])
+        # --- Step 1: name + username + password ---
+        first_box = _first_visible(page, ["input[name='firstName']", "#firstName"], timeout=15000)
         if not first_box:
             result["status"] = "blocked_before_form"
             return result
 
-        first_box.fill(cand["first"])
-        _first_visible(page, ["input[name='lastName']", "#lastName"]).fill(cand["last"])
-        _first_visible(page, ["input[name='Username']", "#username"]).fill(cand["username"])
-        _first_visible(page, ["input[name='Passwd']", "#passwd"]).fill(cand["password"])
-        _first_visible(page, ["input[name='ConfirmPasswd']", "#confirm-passwd"]).fill(cand["password"])
+        # Fill first name
+        try:
+            first_box.fill(cand["first"])
+        except Exception as e:
+            result["status"] = f"error_fill_first: {type(e).__name__}"
+            return result
+
+        # Fill last name safely
+        if not _safe_fill(page, ["input[name='lastName']", "#lastName"], cand["last"]):
+            result["status"] = "last_name_not_found"
+            return result
+
+        # Fill username safely
+        if not _safe_fill(page, ["input[name='Username']", "#username"], cand["username"]):
+            result["status"] = "username_field_not_found"
+            return result
+
+        # Fill password safely
+        if not _safe_fill(page, ["input[name='Passwd']", "#passwd"], cand["password"]):
+            result["status"] = "password_field_not_found"
+            return result
+
+        # Fill confirm password safely
+        if not _safe_fill(page, ["input[name='ConfirmPasswd']", "#confirm-passwd"], cand["password"]):
+            result["status"] = "confirm_password_not_found"
+            return result
+
         _click_next(page)
         page.wait_for_timeout(2500)
 
+        # --- username taken? ---
         body = page.locator("body").inner_text()
         if "username is taken" in body.lower() or "already taken" in body.lower():
             result["status"] = "username_taken"
             return result
 
+        # --- Step 2: phone verification ---
         phone_box = _first_visible(page, ["input[type='tel']", "#phoneNumberId"], timeout=12000)
         if not phone_box:
+            # signup went straight through (rare) -> check AI Studio
             result["status"] = "no_phone_step"
             _verify_ai_studio(page, result, screenshot_dir)
             return result
@@ -287,7 +357,12 @@ def register_account(pw, cand: dict, proxy: dict, sms: SmsProvider,
             return result
 
         number, activation_id = sms.get_number()
-        phone_box.fill(number)
+        if not _safe_fill(page, ["input[type='tel']", "#phoneNumberId"], number, timeout=5000):
+            sms.cancel(activation_id)
+            activation_id = None
+            result["status"] = "phone_field_not_found"
+            return result
+
         _click_next(page)
         page.wait_for_timeout(3000)
 
@@ -298,33 +373,43 @@ def register_account(pw, cand: dict, proxy: dict, sms: SmsProvider,
             result["status"] = "phone_rejected"
             return result
 
+        # --- Step 3: code ---
         code_box = _first_visible(page, ["input[name='code']", "#code", "input[type='tel']"], timeout=15000)
         if not code_box:
             result["status"] = "no_code_field"
             return result
 
         code = sms.get_code(activation_id)
-        code_box.fill(code)
+        if not _safe_fill(page, ["input[name='code']", "#code", "input[type='tel']"], code, timeout=5000):
+            result["status"] = "code_field_not_found"
+            return result
+
         _click_next(page)
         page.wait_for_timeout(4000)
 
+        # --- Step 4: finish remaining optional steps (birthday / gender) ---
         for _ in range(3):
             birthday = _first_visible(page, ["#day", "input[aria-label*='Day']"], timeout=2500)
             if birthday and birthday.is_visible():
                 try:
-                    _first_visible(page, ["#month"]).click()
-                    page.wait_for_timeout(500)
-                    page.locator("li[data-value='4']").first.click()
+                    month = _first_visible(page, ["#month"], timeout=2500)
+                    if month:
+                        month.click()
+                        page.wait_for_timeout(500)
+                        page.locator("li[data-value='4']").first.click()
                 except Exception:
                     pass
                 try:
                     birthday.fill(str(random.randint(1, 28)))
-                    _first_visible(page, ["#year"]).fill(str(random.randint(1988, 2000)))
+                    year_box = _first_visible(page, ["#year"], timeout=2500)
+                    if year_box:
+                        year_box.fill(str(random.randint(1988, 2000)))
                 except Exception:
                     pass
                 _click_next(page)
                 page.wait_for_timeout(2500)
                 continue
+
             gender = _first_visible(page, ["select#gender", "select[aria-label*='Gender']"], timeout=2500)
             if gender and gender.is_visible():
                 try:
@@ -346,6 +431,7 @@ def register_account(pw, cand: dict, proxy: dict, sms: SmsProvider,
             sms.finish(activation_id)
             activation_id = None
 
+        # --- Step 5: check Google AI Studio access ---
         _verify_ai_studio(page, result, screenshot_dir)
         return result
 
@@ -362,6 +448,7 @@ def register_account(pw, cand: dict, proxy: dict, sms: SmsProvider,
 
 
 def _verify_ai_studio(page, result: dict, screenshot_dir: str):
+    """Open AI Studio with the freshly created account and record whether it is usable."""
     try:
         os.makedirs(screenshot_dir, exist_ok=True)
         page.goto(AI_STUDIO_URL, timeout=60000, wait_until="domcontentloaded")
@@ -439,9 +526,11 @@ def main():
             with open("accounts.txt", "a", encoding="utf-8") as f:
                 f.write(f"{res['email']}:{res['password']}:{res['status']}\n")
 
-            units_file.write_text(json.dumps(results, ensure_ascii=False, indent=2),
-                                  encoding="utf-8")
-            time.sleep(random.randint(20, 45))
+            units_file.write_text(
+                json.dumps(results, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+            time.sleep(random.randint(20, 45))  # be gentle between signups
 
     ok = sum(1 for r in results if r["status"] == "registered")
     print(f"\nDone. registered {ok}/{len(results)}. See accounts.txt / {args.out}")
